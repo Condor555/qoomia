@@ -3,125 +3,147 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {invalidateClientJson} from './client-json-cache';
 
-const STORAGE_KEY='le-mie-spese:selected-month';
-const MODE_KEY='le-mie-spese:selected-month-mode';
+const LEGACY_MONTH_KEY='le-mie-spese:selected-month';
+const LEGACY_MODE_KEY='le-mie-spese:selected-month-mode';
+const PERIOD_STATE_KEY='le-mie-spese:selected-period:v3';
 const EVENT_NAME='le-mie-spese:selected-month-changed';
+const PERIOD_STATE_VERSION=3;
+const APP_TIME_ZONE='Europe/Rome';
+const ROLLOVER_CHECK_MS=30_000;
 
-type SelectionMode='current'|'fixed';
+type AutomaticPeriodState={version:3;mode:'automatic';month:string};
+type HistoricalPeriodState={version:3;mode:'historical';month:string;intent:'user';selectedAt:number};
+type PeriodState=AutomaticPeriodState|HistoricalPeriodState;
 
-const valid=(value:string|null):value is string=>Boolean(value&&/^\d{4}-(0[1-9]|1[0-2])$/.test(value));
-const validMode=(value:string|null):value is SelectionMode=>value==='current'||value==='fixed';
+const validMonth=(value:unknown):value is string=>typeof value==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(value);
 
-const padMonth=(value:number)=>String(value).padStart(2,'0');
+/** Return YYYY-MM in Qoomia's server timezone so client and API agree at rollover. */
+export function currentMonth(date=new Date()){
+  const parts=new Intl.DateTimeFormat('en-CA',{
+    timeZone:APP_TIME_ZONE,
+    year:'numeric',
+    month:'2-digit',
+  }).formatToParts(date);
+  const year=parts.find(part=>part.type==='year')?.value;
+  const month=parts.find(part=>part.type==='month')?.value;
+  return year&&month?`${year}-${month}`:`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}`;
+}
 
-/** Return YYYY-MM in the device's local timezone (never UTC). */
-export const currentMonth=(date=new Date())=>`${date.getFullYear()}-${padMonth(date.getMonth()+1)}`;
+const automaticState=(date=new Date()):AutomaticPeriodState=>({
+  version:PERIOD_STATE_VERSION,
+  mode:'automatic',
+  month:currentMonth(date),
+});
 
-const shiftMonth=(month:string,offset:number)=>{
-  const [year,monthNumber]=month.split('-').map(Number);
-  const shifted=new Date(year,monthNumber-1+offset,1);
-  return `${shifted.getFullYear()}-${padMonth(shifted.getMonth()+1)}`;
-};
+function parseTrustedPeriodState(raw:string|null,now=new Date()):PeriodState|null{
+  if(!raw)return null;
+  try{
+    const value=JSON.parse(raw) as Partial<PeriodState>;
+    if(value.version!==PERIOD_STATE_VERSION||!validMonth(value.month))return null;
+    if(value.mode==='historical'&&value.intent==='user'&&typeof value.selectedAt==='number'&&Number.isFinite(value.selectedAt)){
+      return {version:PERIOD_STATE_VERSION,mode:'historical',month:value.month,intent:'user',selectedAt:value.selectedAt};
+    }
+    if(value.mode==='automatic')return automaticState(now);
+  }catch{}
+  return null;
+}
 
-const persist=(month:string,mode:SelectionMode)=>{
-  window.localStorage.setItem(STORAGE_KEY,month);
-  window.localStorage.setItem(MODE_KEY,mode);
-};
+export function resolvePeriodState(raw:string|null,now=new Date()):PeriodState{
+  return parseTrustedPeriodState(raw,now)||automaticState(now);
+}
+
+function readPeriodState(now=new Date()):PeriodState{
+  if(typeof window==='undefined')return automaticState(now);
+  return resolvePeriodState(window.localStorage.getItem(PERIOD_STATE_KEY),now);
+}
+
+function persistPeriodState(state:PeriodState){
+  window.localStorage.setItem(PERIOD_STATE_KEY,JSON.stringify(state));
+  // Keep the legacy key synchronized for older consumers, but never use it to
+  // infer historical intent: only a V3 state carrying intent:'user' can do so.
+  window.localStorage.setItem(LEGACY_MONTH_KEY,state.month);
+  window.localStorage.removeItem(LEGACY_MODE_KEY);
+}
+
+const rotatePeriodCaches=()=>invalidateClientJson(
+  '/api/stats?',
+  '/api/budgets?',
+  '/api/trends?',
+);
 
 const announce=(month:string)=>window.dispatchEvent(new CustomEvent(EVENT_NAME,{detail:month}));
-const rotateMonthCaches=()=>invalidateClientJson('/api/stats?','/api/budgets?','/api/trends?');
 
 export function useSharedMonth(){
   const initial=currentMonth();
   const [month,setMonthState]=useState(initial);
   const monthRef=useRef(initial);
-  const followsCurrentRef=useRef(true);
+  const modeRef=useRef<PeriodState['mode']>('automatic');
 
-  const applyCurrentMonth=useCallback(()=>{
-    if(!followsCurrentRef.current)return;
-    const next=currentMonth();
-    if(monthRef.current===next)return;
-    rotateMonthCaches();
-    monthRef.current=next;
-    persist(next,'current');
-    setMonthState(next);
-    announce(next);
+  const applyState=useCallback((state:PeriodState,{broadcast=false,invalidate=false}={})=>{
+    const changed=monthRef.current!==state.month||modeRef.current!==state.mode;
+    modeRef.current=state.mode;
+    monthRef.current=state.month;
+    persistPeriodState(state);
+    if(invalidate&&changed)rotatePeriodCaches();
+    setMonthState(current=>current===state.month?current:state.month);
+    if(broadcast&&changed)announce(state.month);
   },[]);
 
+  const reconcileAutomaticPeriod=useCallback(()=>{
+    if(modeRef.current!=='automatic')return;
+    const next=automaticState();
+    if(monthRef.current===next.month)return;
+    applyState(next,{broadcast:true,invalidate:true});
+  },[applyState]);
+
   useEffect(()=>{
-    const now=currentMonth();
-    const stored=window.localStorage.getItem(STORAGE_KEY);
-    const storedMode=window.localStorage.getItem(MODE_KEY);
+    // Legacy month/mode keys are intentionally not trusted. Before V3 they did
+    // not prove a deliberate user action and could pin every screen to the
+    // month that had just ended. Only V3 + intent:'user' preserves history.
+    const raw=window.localStorage.getItem(PERIOD_STATE_KEY);
+    const stored=resolvePeriodState(raw);
+    const migratingLegacyState=parseTrustedPeriodState(raw)===null;
+    applyState(stored,{invalidate:migratingLegacyState||stored.month!==monthRef.current});
 
-    // V4.3.3 stored only YYYY-MM. On the first run after this hotfix, a value
-    // equal to the month that has just ended is treated as the old automatic
-    // selection. Older historical selections remain fixed.
-    const legacyFollowsCurrent=!validMode(storedMode)&&valid(stored)&&(
-      stored===now||stored===shiftMonth(now,-1)
-    );
-    const mode:SelectionMode=validMode(storedMode)
-      ?storedMode
-      :legacyFollowsCurrent||!valid(stored)?'current':'fixed';
-    const next=mode==='current'||!valid(stored)?now:stored;
-
-    if(mode==='current'&&valid(stored)&&stored!==now)rotateMonthCaches();
-    followsCurrentRef.current=mode==='current';
-    monthRef.current=next;
-    persist(next,mode);
-    setMonthState(next);
-
-    const sync=(event:Event)=>{
-      const detail=(event as CustomEvent<string>).detail;
-      const value=valid(detail)?detail:window.localStorage.getItem(STORAGE_KEY);
-      if(!valid(value))return;
-      const savedMode=window.localStorage.getItem(MODE_KEY);
-      const followsCurrent=validMode(savedMode)?savedMode==='current':value===currentMonth();
-      followsCurrentRef.current=followsCurrent;
-      const resolved=followsCurrent?currentMonth():value;
-      if(monthRef.current===resolved)return;
-      monthRef.current=resolved;
-      setMonthState(resolved);
+    const sync=()=>{
+      const next=readPeriodState();
+      const changed=next.month!==monthRef.current||next.mode!==modeRef.current;
+      modeRef.current=next.mode;
+      monthRef.current=next.month;
+      if(changed)setMonthState(next.month);
     };
-
-    const onFocus=()=>applyCurrentMonth();
-    const onVisible=()=>{if(document.visibilityState==='visible')applyCurrentMonth()};
-    const onPageShow=()=>applyCurrentMonth();
-    let midnightTimer:ReturnType<typeof setTimeout>|undefined;
-    const scheduleMidnight=()=>{
-      const date=new Date();
-      const nextMidnight=new Date(date.getFullYear(),date.getMonth(),date.getDate()+1,0,0,1);
-      midnightTimer=setTimeout(()=>{
-        applyCurrentMonth();
-        scheduleMidnight();
-      },Math.max(1000,nextMidnight.getTime()-date.getTime()));
+    const onStorage=(event:StorageEvent)=>{
+      if(event.key===PERIOD_STATE_KEY)sync();
     };
+    const onFocus=()=>reconcileAutomaticPeriod();
+    const onVisible=()=>{if(document.visibilityState==='visible')reconcileAutomaticPeriod()};
+    const onPageShow=()=>reconcileAutomaticPeriod();
+    const rolloverTimer=window.setInterval(reconcileAutomaticPeriod,ROLLOVER_CHECK_MS);
 
     window.addEventListener(EVENT_NAME,sync);
-    window.addEventListener('storage',sync);
+    window.addEventListener('storage',onStorage);
     window.addEventListener('focus',onFocus);
     window.addEventListener('pageshow',onPageShow);
     document.addEventListener('visibilitychange',onVisible);
-    scheduleMidnight();
 
     return()=>{
       window.removeEventListener(EVENT_NAME,sync);
-      window.removeEventListener('storage',sync);
+      window.removeEventListener('storage',onStorage);
       window.removeEventListener('focus',onFocus);
       window.removeEventListener('pageshow',onPageShow);
       document.removeEventListener('visibilitychange',onVisible);
-      if(midnightTimer)clearTimeout(midnightTimer);
+      window.clearInterval(rolloverTimer);
     };
-  },[applyCurrentMonth]);
+  },[applyState,reconcileAutomaticPeriod]);
 
   const setMonth=useCallback((value:string)=>{
-    if(!valid(value))return;
-    const mode:SelectionMode=value===currentMonth()?'current':'fixed';
-    followsCurrentRef.current=mode==='current';
-    monthRef.current=value;
-    persist(value,mode);
-    setMonthState(value);
-    announce(value);
-  },[]);
+    if(!validMonth(value))return;
+    const now=currentMonth();
+    const next:PeriodState=value===now
+      ?automaticState()
+      :{version:PERIOD_STATE_VERSION,mode:'historical',month:value,intent:'user',selectedAt:Date.now()};
+    applyState(next,{broadcast:true,invalidate:true});
+  },[applyState]);
 
   return {month,setMonth,isCurrent:month===currentMonth()};
 }
