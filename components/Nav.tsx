@@ -60,6 +60,12 @@ const navigationTabs: NavigationTab[] = [
 
 const hiddenRoutes = new Set(['/login', '/registrati', '/onboarding']);
 
+function monthBounds(month:string){
+  const [year,monthNumber]=month.split('-').map(Number);
+  const lastDay=new Date(year,monthNumber,0).getDate();
+  return {start:`${month}-01`,end:`${month}-${String(lastDay).padStart(2,'0')}`};
+}
+
 function NavigationIcon({icon}: {icon: NavigationTab['icon']}) {
   if (icon === 'movements') {
     return <ArrowsDownUpIcon size={22} weight="regular" aria-hidden="true" />;
@@ -78,11 +84,14 @@ export default function Nav() {
     if(href==='/'||href==='/statistiche')requests.push(cachedJson(`/api/stats?month=${encodeURIComponent(month)}`));
     if(href==='/statistiche')requests.push(cachedJson(`/api/trends?month=${encodeURIComponent(month)}&months=6`));
     if(href==='/budget')requests.push(cachedJson(`/api/budgets?month=${encodeURIComponent(month)}`));
-    if(href==='/movimenti')requests.push(
-      cachedJson('/api/transactions?page=1&size=30'),
-      cachedJson('/api/categories'),
-      cachedJson('/api/members'),
-    );
+    if(href==='/movimenti'){
+      const range=monthBounds(month);
+      requests.push(
+        cachedJson(`/api/transactions?page=1&size=30&start=${range.start}&end=${range.end}`),
+        cachedJson('/api/categories'),
+        cachedJson('/api/members'),
+      );
+    }
     for(const request of requests)void request.catch(()=>{});
   };
 

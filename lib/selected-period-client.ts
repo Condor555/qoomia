@@ -69,6 +69,7 @@ const rotatePeriodCaches=()=>invalidateClientJson(
   '/api/stats?',
   '/api/budgets?',
   '/api/trends?',
+  '/api/transactions?',
 );
 
 const announce=(month:string)=>window.dispatchEvent(new CustomEvent(EVENT_NAME,{detail:month}));

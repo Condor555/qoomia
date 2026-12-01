@@ -13,6 +13,7 @@ import {amountForSave} from '../../lib/amount-expression';
 import {useI18n} from '../../components/LanguageProvider';
 import {cachedJson,invalidateClientJson} from '../../lib/client-json-cache';
 import {hapticFeedback} from '../../lib/haptics';
+import {currentMonth,useSharedMonth} from '../../lib/selected-period-client';
 import {EmptyState,SkeletonRows} from '../../components/UXFeedback';
 
 type Transaction={
@@ -35,6 +36,33 @@ type Kind='expense'|'income';
 type Scope='occurrence'|'series';
 type ModalView='detail'|'edit'|'delete';
 type ViewMode='list'|'calendar';
+type RangeMode='period'|'custom';
+type PersistedMovementState={version:1;viewMode:ViewMode;rangeMode:RangeMode;rangeAnchorMonth:string;periodStart:string;periodEnd:string;q:string;categoryFilter:string;kindFilter:string;author:string};
+
+const MOVEMENT_STATE_KEY='qoomia:movements:view-state:v1';
+const validMonth=(value:unknown):value is string=>typeof value==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(value);
+const validDate=(value:unknown):value is string=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value);
+const validView=(value:unknown):value is ViewMode=>value==='list'||value==='calendar';
+
+function readMovementState():PersistedMovementState|null{
+  if(typeof window==='undefined')return null;
+  try{
+    const value=JSON.parse(window.localStorage.getItem(MOVEMENT_STATE_KEY)||'null') as Partial<PersistedMovementState>|null;
+    if(!value||value.version!==1)return null;
+    return {
+      version:1,
+      viewMode:validView(value.viewMode)?value.viewMode:'list',
+      rangeMode:value.rangeMode==='custom'&&validMonth(value.rangeAnchorMonth)&&validDate(value.periodStart)&&validDate(value.periodEnd)&&value.periodStart<=value.periodEnd?'custom':'period',
+      rangeAnchorMonth:validMonth(value.rangeAnchorMonth)?value.rangeAnchorMonth:'',
+      periodStart:validDate(value.periodStart)?value.periodStart:'',
+      periodEnd:validDate(value.periodEnd)?value.periodEnd:'',
+      q:typeof value.q==='string'?value.q:'',
+      categoryFilter:typeof value.categoryFilter==='string'?value.categoryFilter:'',
+      kindFilter:value.kindFilter==='expense'||value.kindFilter==='income'?value.kindFilter:'',
+      author:typeof value.author==='string'?value.author:'',
+    };
+  }catch{return null}
+}
 
 function localDateKey(value=new Date()){
   const year=value.getFullYear();
@@ -43,7 +71,7 @@ function localDateKey(value=new Date()){
   return `${year}-${month}-${day}`;
 }
 
-function currentMonthKey(){return localDateKey().slice(0,7)}
+function currentMonthKey(){return currentMonth()}
 
 function monthBounds(month:string){
   const [year,monthNumber]=month.split('-').map(Number);
@@ -71,13 +99,18 @@ function calendarCells(month:string){
 
 export default function Movimenti(){
   const {currency,date:formatDate,localeTag,t}=useI18n();
+  const {month,setMonth}=useSharedMonth();
+  const initialPeriod=monthBounds(month);
   const [rows,setRows]=useState<Transaction[]>([]);
   const [categories,setCategories]=useState<Category[]>([]);
   const [members,setMembers]=useState<Member[]>([]);
   const [q,setQ]=useState('');
   const [debouncedQ,setDebouncedQ]=useState('');
-  const [periodStart,setPeriodStart]=useState('');
-  const [periodEnd,setPeriodEnd]=useState('');
+  const [periodStart,setPeriodStart]=useState(initialPeriod.start);
+  const [periodEnd,setPeriodEnd]=useState(initialPeriod.end);
+  const [rangeMode,setRangeMode]=useState<RangeMode>('period');
+  const [rangeAnchorMonth,setRangeAnchorMonth]=useState(month);
+  const [stateHydrated,setStateHydrated]=useState(false);
   const [categoryFilter,setCategoryFilter]=useState('');
   const [kindFilter,setKindFilter]=useState('');
   const [author,setAuthor]=useState('');
@@ -88,8 +121,8 @@ export default function Movimenti(){
   const [loading,setLoading]=useState(false);
   const [reloadToken,setReloadToken]=useState(0);
   const [viewMode,setViewMode]=useState<ViewMode>('list');
-  const [calendarMonth,setCalendarMonth]=useState(currentMonthKey);
-  const [selectedDay,setSelectedDay]=useState(localDateKey);
+  const [calendarMonth,setCalendarMonth]=useState(month);
+  const [selectedDay,setSelectedDay]=useState(()=>month===currentMonthKey()?localDateKey():`${month}-01`);
   const [filtersOpen,setFiltersOpen]=useState(false);
 
   const [editing,setEditing]=useState<Transaction|null>(null);
@@ -106,6 +139,49 @@ export default function Movimenti(){
   const listRequestRef=useRef(0);
   const metadataRequestRef=useRef(0);
   const listAbortRef=useRef<AbortController|null>(null);
+
+  useEffect(()=>{
+    const saved=readMovementState();
+    if(saved){
+      setViewMode(saved.viewMode);
+      setRangeMode(saved.rangeMode);
+      setRangeAnchorMonth(saved.rangeAnchorMonth||month);
+      if(saved.rangeMode==='custom'){
+        setPeriodStart(saved.periodStart);
+        setPeriodEnd(saved.periodEnd);
+      }else{
+        const bounds=monthBounds(month);
+        setPeriodStart(bounds.start);
+        setPeriodEnd(bounds.end);
+      }
+      setQ(saved.q);
+      setDebouncedQ(saved.q.trim());
+      setCategoryFilter(saved.categoryFilter);
+      setKindFilter(saved.kindFilter);
+      setAuthor(saved.author);
+    }
+    setCalendarMonth(month);
+    setSelectedDay(month===currentMonthKey()?localDateKey():`${month}-01`);
+    setStateHydrated(true);
+  },[]);
+
+  useEffect(()=>{
+    if(!stateHydrated)return;
+    setCalendarMonth(month);
+    setSelectedDay(month===currentMonthKey()?localDateKey():`${month}-01`);
+    setPage(1);
+    if(rangeMode==='period'||rangeAnchorMonth!==month){
+      const bounds=monthBounds(month);
+      setRangeMode('period');setRangeAnchorMonth(month);
+      setPeriodStart(bounds.start);setPeriodEnd(bounds.end);
+    }
+  },[month,rangeMode,rangeAnchorMonth,stateHydrated]);
+
+  useEffect(()=>{
+    if(!stateHydrated)return;
+    const state:PersistedMovementState={version:1,viewMode,rangeMode,rangeAnchorMonth,periodStart,periodEnd,q,categoryFilter,kindFilter,author};
+    window.localStorage.setItem(MOVEMENT_STATE_KEY,JSON.stringify(state));
+  },[stateHydrated,viewMode,rangeMode,rangeAnchorMonth,periodStart,periodEnd,q,categoryFilter,kindFilter,author]);
 
   async function loadMetadata(targetSpaceId?:string){
     const request=++metadataRequestRef.current;
@@ -127,6 +203,7 @@ export default function Movimenti(){
   },[q]);
 
   useEffect(()=>{
+    if(!stateHydrated)return;
     const request=++listRequestRef.current;
     listAbortRef.current?.abort();
     const controller=new AbortController();listAbortRef.current=controller;
@@ -154,7 +231,7 @@ export default function Movimenti(){
       .catch(error=>{if(error?.name!=='AbortError'&&request===listRequestRef.current){setRows([]);setCount(0);setError(error?.message||'Errore di connessione.')}})
       .finally(()=>{if(request===listRequestRef.current)setLoading(false)});
     return()=>controller.abort();
-  },[debouncedQ,periodStart,periodEnd,author,categoryFilter,kindFilter,page,spaceId,reloadToken,viewMode,calendarMonth]);
+  },[stateHydrated,debouncedQ,periodStart,periodEnd,author,categoryFilter,kindFilter,page,spaceId,reloadToken,viewMode,calendarMonth]);
 
   useEffect(()=>{loadMetadata()},[]);
   useEffect(()=>onActiveSpaceChanged(id=>{
@@ -162,11 +239,23 @@ export default function Movimenti(){
     setSpaceId(id);setRows([]);setCount(0);setPage(1);setAuthor('');setCategoryFilter('');setEditing(null);void loadMetadata(id);
   }),[]);
 
-  function changeRange(range:DateRange){setPeriodStart(range.start);setPeriodEnd(range.end);setPage(1)}
-  const activeFilterCount=[Boolean(periodStart||periodEnd),Boolean(author),Boolean(categoryFilter),Boolean(kindFilter)].filter(Boolean).length;
+  function changeRange(range:DateRange){
+    if(!range.start||!range.end){
+      const next=currentMonth();
+      const bounds=monthBounds(next);
+      setRangeMode('period');setRangeAnchorMonth(next);setPeriodStart(bounds.start);setPeriodEnd(bounds.end);setMonth(next);setPage(1);
+      return;
+    }
+    const startMonth=range.start.slice(0,7),endMonth=range.end.slice(0,7);
+    const anchorMonth=startMonth===endMonth?startMonth:month;
+    setPeriodStart(range.start);setPeriodEnd(range.end);setRangeMode('custom');setRangeAnchorMonth(anchorMonth);setPage(1);
+    if(startMonth===endMonth)setMonth(startMonth);
+  }
+  const periodFilterActive=rangeMode==='custom'||month!==currentMonth();
+  const activeFilterCount=[periodFilterActive,Boolean(author),Boolean(categoryFilter),Boolean(kindFilter)].filter(Boolean).length;
   const hasFilters=Boolean(q.trim()||activeFilterCount);
   function changeSearch(value:string){setQ(value);if(!value.trim()){setDebouncedQ('');setPage(1);setError('')}}
-  function clearFilters(){setPeriodStart('');setPeriodEnd('');setAuthor('');setCategoryFilter('');setKindFilter('');setPage(1);setError('')}
+  function clearFilters(){const next=currentMonth();const bounds=monthBounds(next);setRangeMode('period');setRangeAnchorMonth(next);setPeriodStart(bounds.start);setPeriodEnd(bounds.end);setMonth(next);setAuthor('');setCategoryFilter('');setKindFilter('');setPage(1);setError('')}
   function clearAllFilters(){changeSearch('');clearFilters()}
   function refresh(){invalidateClientJson('/api/transactions','/api/stats','/api/budgets');setReloadToken(value=>value+1)}
 
@@ -196,14 +285,17 @@ export default function Movimenti(){
     setViewMode(next);
     setPage(1);
     if(next==='calendar'){
-      const nextMonth=periodStart?.slice(0,7)||currentMonthKey();
-      setCalendarMonth(nextMonth);
-      setSelectedDay(nextMonth===currentMonthKey()?localDateKey():`${nextMonth}-01`);
+      setCalendarMonth(month);
+      setSelectedDay(month===currentMonthKey()?localDateKey():`${month}-01`);
     }
   }
 
   function changeCalendarMonth(offset:number){
     const next=moveMonth(calendarMonth,offset);
+    const bounds=monthBounds(next);
+    setRangeMode('period');setRangeAnchorMonth(next);
+    setPeriodStart(bounds.start);setPeriodEnd(bounds.end);
+    setMonth(next);
     setCalendarMonth(next);
     setSelectedDay(next===currentMonthKey()?localDateKey():`${next}-01`);
     setPage(1);
@@ -302,7 +394,7 @@ export default function Movimenti(){
   return <>
     <header className="page-head movements-head"><div><h1>{t('movements.title')}</h1><p>{loading?t('movements.updating'):count===1?t('movements.one'):t('movements.many',{count})}</p></div><div className="movement-view-toggle" role="group" aria-label={t('movements.title')}><button type="button" className={viewMode==='list'?'active':''} aria-pressed={viewMode==='list'} onClick={()=>setMode('list')}><Icon name="list" size={18}/><span>{t('movements.listView')}</span></button><button type="button" className={viewMode==='calendar'?'active':''} aria-pressed={viewMode==='calendar'} onClick={()=>setMode('calendar')}><Icon name="calendar" size={18}/><span>{t('movements.calendarView')}</span></button></div></header>
     <div className="movement-search-toolbar"><div className="search-box surface"><Icon name="search" size={19}/><input value={q} onChange={event=>changeSearch(event.target.value)} placeholder={t('movements.search')} aria-label={t('movements.search')}/>{q&&<button type="button" className="search-clear" aria-label="Cancella ricerca" onClick={()=>changeSearch('')}>×</button>}</div><button type="button" className={`movement-filter-button${activeFilterCount?' active':''}`} aria-label={activeFilterCount?`Filtri, ${activeFilterCount} attivi`:'Apri filtri'} aria-haspopup="dialog" onClick={()=>setFiltersOpen(true)}><Icon name="more" size={22}/>{activeFilterCount>0&&<span aria-hidden="true">{activeFilterCount}</span>}</button></div>
-    {activeFilterCount>0&&<div className="movement-active-filters" aria-label="Filtri attivi">{(periodStart||periodEnd)&&<button type="button" onClick={()=>changeRange({start:'',end:''})}><span>Periodo</span><b aria-hidden="true">×</b></button>}{categoryFilter&&<button type="button" onClick={()=>{setCategoryFilter('');setPage(1)}}><span>{categoryFilter}</span><b aria-hidden="true">×</b></button>}{kindFilter&&<button type="button" onClick={()=>{setKindFilter('');setPage(1)}}><span>{kindFilter==='expense'?'Uscite':'Entrate'}</span><b aria-hidden="true">×</b></button>}{author&&<button type="button" onClick={()=>{setAuthor('');setPage(1)}}><span>{members.find(member=>member.userId===author)?.name||'Autore'}</span><b aria-hidden="true">×</b></button>}<button type="button" className="movement-reset-shortcut" onClick={clearFilters}>Azzera</button></div>}
+    {activeFilterCount>0&&<div className="movement-active-filters" aria-label="Filtri attivi">{periodFilterActive&&<button type="button" onClick={()=>changeRange({start:'',end:''})}><span>Periodo</span><b aria-hidden="true">×</b></button>}{categoryFilter&&<button type="button" onClick={()=>{setCategoryFilter('');setPage(1)}}><span>{categoryFilter}</span><b aria-hidden="true">×</b></button>}{kindFilter&&<button type="button" onClick={()=>{setKindFilter('');setPage(1)}}><span>{kindFilter==='expense'?'Uscite':'Entrate'}</span><b aria-hidden="true">×</b></button>}{author&&<button type="button" onClick={()=>{setAuthor('');setPage(1)}}><span>{members.find(member=>member.userId===author)?.name||'Autore'}</span><b aria-hidden="true">×</b></button>}<button type="button" className="movement-reset-shortcut" onClick={clearFilters}>Azzera</button></div>}
     {error&&<div className="auth-error" role="alert">{error}</div>}
     {viewMode==='list'&&<>
       {loading&&!rows.length&&<SkeletonRows rows={5} className="movements-loading"/>}
